@@ -47,6 +47,7 @@ var defaultChromeArgs = []string{
 	"--disable-translate",
 	"--metrics-recording-only",
 	"--no-first-run",
+	"--no-default-browser-check",
 	"--safebrowsing-disable-auto-update",
 	// "--enable-automation", // https://github.com/zserge/lorca/issues/167
 	"--password-store=basic",
