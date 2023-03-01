@@ -48,7 +48,7 @@ var defaultChromeArgs = []string{
 	"--metrics-recording-only",
 	"--no-first-run",
 	"--safebrowsing-disable-auto-update",
-	"--enable-automation",
+	// "--enable-automation", // https://github.com/zserge/lorca/issues/167
 	"--password-store=basic",
 	"--use-mock-keychain",
 }
