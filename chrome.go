@@ -10,13 +10,18 @@ import (
 	"log"
 	"os/exec"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/net/websocket"
 )
 
 type h = map[string]interface{}
+
+// devtoolsOrigin is the Origin of DevTools websocket connections
+const devtoolsOrigin = "http://127.0.0.1"
 
 // Result is a struct for the resulting value of the JS expression or an error.
 type result struct {
@@ -38,6 +43,7 @@ type msg struct {
 type chrome struct {
 	sync.Mutex
 	cmd      *exec.Cmd
+	exited   chan struct{} // closed when the browser process has exited and was reaped
 	ws       *websocket.Conn
 	id       int32
 	target   string
@@ -55,6 +61,12 @@ func newChromeWithArgs(chromeBinary string, args ...string) (*chrome, error) {
 		bindings: map[string]bindingFunc{},
 	}
 
+	// Chrome 111+ rejects DevTools websocket connections from origins which are not
+	// allowed explicitly, allow the one used by Dial below unless set by the caller
+	if !hasArg(args, "--remote-allow-origins") {
+		args = append(args, "--remote-allow-origins="+devtoolsOrigin)
+	}
+
 	// Start chrome process
 	c.cmd = exec.Command(chromeBinary, args...)
 	pipe, err := c.cmd.StderrPipe()
@@ -64,6 +76,14 @@ func newChromeWithArgs(chromeBinary string, args ...string) (*chrome, error) {
 	if err := c.cmd.Start(); err != nil {
 		return nil, err
 	}
+
+	// The process is waited for (and reaped) only here, kill and callers use the exited
+	// channel. Reading cmd.ProcessState elsewhere would race with cmd.Wait.
+	c.exited = make(chan struct{})
+	go func() {
+		_ = c.cmd.Wait()
+		close(c.exited)
+	}()
 
 	// Wait for websocket address to be printed to stderr
 	re := regexp.MustCompile(`^DevTools listening on (ws://.*?)\r?\n$`)
@@ -75,7 +95,7 @@ func newChromeWithArgs(chromeBinary string, args ...string) (*chrome, error) {
 	wsURL := m[1]
 
 	// Open a websocket
-	c.ws, err = websocket.Dial(wsURL, "", "http://127.0.0.1")
+	c.ws, err = websocket.Dial(wsURL, "", devtoolsOrigin)
 	if err != nil {
 		c.kill()
 		return nil, err
@@ -105,7 +125,7 @@ func newChromeWithArgs(chromeBinary string, args ...string) (*chrome, error) {
 	} {
 		if _, err := c.send(method, args); err != nil {
 			c.kill()
-			c.cmd.Wait()
+			<-c.exited
 			return nil, err
 		}
 	}
@@ -503,17 +523,39 @@ func (c *chrome) png(x, y, width, height int, bg uint32, scale float32) ([]byte,
 	return pdf.Data, err
 }
 
+// gracefulCloseTimeout is how long kill waits for the browser to exit after Browser.close
+var gracefulCloseTimeout = 3 * time.Second
+
 func (c *chrome) kill() error {
-	if c.ws != nil {
-		if err := c.ws.Close(); err != nil {
-			return err
-		}
-	}
 	// TODO: cancel all pending requests
-	if state := c.cmd.ProcessState; state == nil || !state.Exited() {
-		return c.cmd.Process.Kill()
+	select {
+	case <-c.exited:
+		if c.ws != nil {
+			_ = c.ws.Close()
+		}
+		return nil
+	default:
 	}
-	return nil
+
+	// Close the browser gracefully, so its helper processes shut down cleanly
+	// (a killed browser leaves them to crash), kill it if it doesn't exit in time
+	if c.ws != nil {
+		id := atomic.AddInt32(&c.id, 1)
+		if err := websocket.JSON.Send(c.ws, h{"id": int(id), "method": "Browser.close"}); err == nil {
+			select {
+			case <-c.exited:
+			case <-time.After(gracefulCloseTimeout):
+			}
+		}
+		_ = c.ws.Close()
+	}
+
+	select {
+	case <-c.exited:
+		return nil
+	default:
+	}
+	return c.cmd.Process.Kill()
 }
 
 func readUntilMatch(r io.ReadCloser, re *regexp.Regexp) ([]string, error) {
@@ -532,6 +574,16 @@ func readUntilMatch(r io.ReadCloser, re *regexp.Regexp) ([]string, error) {
 func contains(arr []string, x string) bool {
 	for _, n := range arr {
 		if x == n {
+			return true
+		}
+	}
+	return false
+}
+
+// hasArg checks whether a command line switch is present, with or without a value
+func hasArg(args []string, name string) bool {
+	for _, a := range args {
+		if a == name || strings.HasPrefix(a, name+"=") {
 			return true
 		}
 	}

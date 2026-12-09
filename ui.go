@@ -84,16 +84,10 @@ func New(url, dir string, width, height int, customArgs ...string) (UI, error) {
 	args = append(args, "--remote-debugging-port=0")
 
 	chrome, err := newChromeWithArgs(ChromeExecutable(), args...)
-	done := make(chan struct{})
 	if err != nil {
 		return nil, err
 	}
-
-	go func() {
-		chrome.cmd.Wait()
-		close(done)
-	}()
-	return &ui{chrome: chrome, done: done, tmpDir: tmpDir}, nil
+	return &ui{chrome: chrome, done: chrome.exited, tmpDir: tmpDir}, nil
 }
 
 func (u *ui) Done() <-chan struct{} {
